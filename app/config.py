@@ -79,6 +79,7 @@ class AcmeSettings(BaseSettings):
     mail_target_regex: Pattern = r'[^@]+@[^@]+\.[^@]+'  # type: ignore[assignment]
     mail_required: bool = True
     target_domain_regex: Pattern = r'[^\*]+\.[^\.]+'  # type: ignore[assignment]  # disallow wildcard
+    target_domain_allow_wildcard: bool = False
 
     model_config = SettingsConfigDict(env_prefix='acme_', secrets_dir='/run/secrets')
 

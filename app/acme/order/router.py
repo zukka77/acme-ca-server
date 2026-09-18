@@ -9,7 +9,7 @@ from config import settings
 from fastapi import APIRouter, Depends, Response, status
 from jwcrypto.common import base64url_decode
 from logger import logger
-from pydantic import BaseModel, conlist, constr
+from pydantic import BaseModel, conlist, constr, field_validator
 
 from ..certificate.service import SerialNumberConverter, check_csr
 from ..exceptions import ACMEException
@@ -18,7 +18,18 @@ from ..middleware import RequestData, SignedRequest
 
 class NewOrderDomain(BaseModel):
     type: Literal['dns']  # noqa: A003 (allow shadowing builtin "type")
-    value: constr(pattern=f'^{settings.acme.target_domain_regex.pattern.strip().removeprefix("^").removesuffix("$")}$')  # type: ignore[valid-type]
+    value: str
+
+    @field_validator('value')
+    @classmethod
+    def valid_domain(cls, value: str) -> str:
+        wildcard = value.startswith('*.')
+        domain = value[2:] if wildcard else value
+        if wildcard and not settings.acme.target_domain_allow_wildcard:
+            raise ValueError('wildcard domains are disabled')
+        if not settings.acme.target_domain_regex.fullmatch(domain):
+            raise ValueError('domain is not allowed by ACME_TARGET_DOMAIN_REGEX')
+        return value
 
 
 class NewOrderPayload(BaseModel):
@@ -86,12 +97,16 @@ async def submit_order(response: Response, data: Annotated[RequestData[NewOrderP
             data.account_id,
         )
         await sql.execmany(
-            """insert into authorizations (id, order_id, domain) values ($1, $2, $3)""",
-            *[(authz_ids[domain], order_id, domain) for domain in domains],
+            """insert into authorizations (id, order_id, domain, wildcard) values ($1, $2, $3, $4)""",
+            *[(authz_ids[domain], order_id, domain[2:] if domain.startswith('*.') else domain, domain.startswith('*.')) for domain in domains],
         )
         await sql.execmany(
-            """insert into challenges (id, authz_id, token) values ($1, $2, $3)""",
+            """insert into challenges (id, authz_id, token, type) values ($1, $2, $3, 'dns-01')""",
             *[(chal_ids[domain], authz_ids[domain], chal_tkns[domain]) for domain in domains],
+        )
+        await sql.execmany(
+            """insert into challenges (id, authz_id, token, type) values ($1, $2, $3, 'http-01')""",
+            *[(secrets.token_urlsafe(16), authz_ids[domain], secrets.token_urlsafe(32)) for domain in domains if not domain.startswith('*.')],
         )
 
     response.headers['Location'] = f'{settings.external_url}acme/orders/{order_id}'
@@ -115,7 +130,7 @@ async def view_order(response: Response, order_id: str, data: Annotated[RequestD
         if not record:
             raise ACMEException(status_code=status.HTTP_404_NOT_FOUND, exctype='malformed', detail='Unknown order for current account.', new_nonce=data.new_nonce)
         order_status, expires_at, err = record
-        authzs = [row async for row in sql("""select id, domain from authorizations where order_id = $1""", order_id)]
+        authzs = [row async for row in sql("""select id, domain, wildcard from authorizations where order_id = $1""", order_id)]
         cert_record = await sql.record("""select serial_number, not_valid_before, not_valid_after from certificates where order_id = $1""", order_id)
     if cert_record:
         cert_sn, not_valid_before, not_valid_after = cert_record
@@ -128,8 +143,8 @@ async def view_order(response: Response, order_id: str, data: Annotated[RequestD
     return order_response(
         status=order_status,
         expires_at=expires_at,
-        domains=[domain for _, domain in authzs],
-        authz_ids=[authz_id for authz_id, _ in authzs],
+        domains=[f'*.{domain}' if wildcard else domain for _, domain, wildcard in authzs],
+        authz_ids=[authz_id for authz_id, _, _ in authzs],
         order_id=order_id,
         not_valid_before=not_valid_before if cert_record else None,
         not_valid_after=not_valid_after if cert_record else None,
@@ -170,9 +185,12 @@ async def finalize_order(response: Response, order_id: str, data: Annotated[Requ
             await sql.exec("""update orders set status='processing' where id = $1 and status = 'ready'""", order_id)
 
     async with db.transaction(readonly=True) as sql:
-        records = [(authz_id, domain) async for authz_id, domain, *_ in sql("""select id, domain from authorizations where order_id = $1 and status = 'valid'""", order_id)]
-    domains = [domain for authz_id, domain in records]
-    authz_ids = [authz_id for authz_id, domain in records]
+        records = [
+            (authz_id, domain, wildcard)
+            async for authz_id, domain, wildcard in sql("""select id, domain, wildcard from authorizations where order_id = $1 and status = 'valid'""", order_id)
+        ]
+    domains = [f'*.{domain}' if wildcard else domain for authz_id, domain, wildcard in records]
+    authz_ids = [authz_id for authz_id, _, _ in records]
 
     csr_bytes = base64url_decode(data.payload.csr)
 

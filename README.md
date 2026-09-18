@@ -1,12 +1,16 @@
 # ACME CA Server
 
+This project is a fork of [knrdl/acme-ca-server](https://github.com/knrdl/acme-ca-server).
+
+> **Warning:** DNS-01 challenge support in this fork was implemented by Codex. Review and test it in your environment before relying on it for certificate issuance.
+
 [![Build](https://github.com/knrdl/acme-ca-server/actions/workflows/docker-image.yml/badge.svg)](https://github.com/knrdl/acme-ca-server/actions/workflows/docker-image.yml)
 
 A self-hosted ACME server with a built-in CA and optional web interface.
 
 ## Features
 
-* ✅ **ACME Server** implementation (supports `http-01` challenge)
+* ✅ **ACME Server** implementation (supports `http-01` and `dns-01` challenges, including optional wildcard certificates)
 * 🔐 **Built-in CA** to sign/revoke certificates (can be replaced with an external CA), CA rollover is supported
 * ✉️ **Mail notifications**  (for account creation, expiring and expired certificates) with customizable templates
 * 🌐 **Web UI** (certificate and domain log) with customizable templates
@@ -99,6 +103,12 @@ The app listens on port **8080** for HTTP traffic.
 docker run -it --rm certbot/certbot certonly --server https://acme.mydomain.org/acme/directory --standalone --no-eff-email --email user1@mydomain.org -v --domains test1.mydomain.org
 ```
 
+### DNS-01 and wildcard certificates
+
+For DNS-01, configure your ACME client to create a TXT record at `_acme-challenge.test1.mydomain.org` and select its `dns-01` challenge. The record value is the base64url-encoded SHA-256 digest of the ACME key authorization; the client calculates it from the challenge token and account key. The CA checks its system DNS resolver first. If the expected value is absent or the lookup fails, it also queries the authoritative nameservers directly. The CA therefore needs DNS access to its configured resolver and, for the fallback, to authoritative servers on port 53 (UDP and TCP). The DNS-01 challenge works for domains without an HTTP endpoint.
+
+To request a wildcard certificate, set `ACME_TARGET_DOMAIN_ALLOW_WILDCARD=True` on the CA and use a DNS-01 capable ACME client to request `*.mydomain.org`. Wildcard authorizations require DNS-01 and place the TXT record at `_acme-challenge.mydomain.org`. The existing `ACME_TARGET_DOMAIN_REGEX` is checked against `mydomain.org`, without the `*.` prefix. The flag defaults to `False`, so existing domain policy is unchanged until wildcard issuance is enabled.
+
 ## Customizations
 
 ### Environment Variables
@@ -114,7 +124,8 @@ For instance, `DB_DSN` can be provided either as an env var or as a file at `/ru
 | ACME_TERMS_OF_SERVICE_URL        | `None`        | Optional URL which the ACME client can show when the user has to accept the terms of service, e.g. https://acme.mydomain.org/terms             |
 | ACME_MAIL_REQUIRED        | `True`       | whether the user has to provide a mail address to obtain certificates via the ACME client (recommended)        |
 | ACME_MAIL_TARGET_REGEX        | any mail address       | restrict the format of user-provided mail addresses. E.g. `[^@]+@mydomain\.org` only allows mail addresses from mydomain.org             |
-| ACME_TARGET_DOMAIN_REGEX        | any non-wildcard domain name       | restrict the domain names for which certificates can be requested via ACME. E.g. `[^\*]+\.mydomain\.org` only allows domain names from mydomain.org             |
+| ACME_TARGET_DOMAIN_REGEX        | any non-wildcard domain name       | restrict the domain names for which certificates can be requested via ACME. For wildcard requests, this matches the base domain. E.g. `[^\*]+\.mydomain\.org` only allows domain names from mydomain.org             |
+| ACME_TARGET_DOMAIN_ALLOW_WILDCARD | `False` | Allow wildcard orders, validated using DNS-01 only. The domain regex still restricts the base domain. |
 | CA_ENABLED        | `True`       | whether the internal CA is enabled, set this to false when providing a custom CA implementation  |
 | CA_ENCRYPTION_KEY        | will be generated if not provided       | the key to protect the CA private keys at rest (encrypted in the database)  |
 | CA_IMPORT_DIR        | `/import`       | where the *ca.pem* and *ca.key* are initially imported from, see 2. <br>CA rollover is as simple as placing a new cert and key in this directory. The server will detect and import them at startup. |
@@ -222,7 +233,7 @@ A custom CA backend must also handle the CRL (certificate revocation list) distr
 flowchart LR
     accounts -->|1:0..n| orders
     orders -->|1:1..n| authorizations
-    authorizations -->|1:1| challenges
+    authorizations -->|1:1..2| challenges
     orders -->|1:0..1| certificates
 ```
 
