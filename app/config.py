@@ -1,10 +1,11 @@
 import sys
 from datetime import timedelta
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Literal, Optional, Pattern
 
 from logger import logger
-from pydantic import AnyHttpUrl, EmailStr, PostgresDsn, SecretStr, model_validator
+from pydantic import AnyHttpUrl, EmailStr, PostgresDsn, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -80,8 +81,19 @@ class AcmeSettings(BaseSettings):
     mail_required: bool = True
     target_domain_regex: Pattern = r'[^\*]+\.[^\.]+'  # type: ignore[assignment]  # disallow wildcard
     target_domain_allow_wildcard: bool = False
+    dns01_resolvers: str | None = None
 
     model_config = SettingsConfigDict(env_prefix='acme_', secrets_dir='/run/secrets')
+
+    @field_validator('dns01_resolvers')
+    @classmethod
+    def validate_dns01_resolvers(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        resolvers = [resolver.strip() for resolver in value.split(',')]
+        if any(not resolver for resolver in resolvers):
+            raise ValueError('ACME_DNS01_RESOLVERS must be a comma-separated list of IP addresses')
+        return ','.join(str(ip_address(resolver)) for resolver in resolvers)
 
 
 class Settings(BaseSettings):
